@@ -2431,7 +2431,16 @@ class TemplatedRingAttention(torch.autograd.Function):
         kv_buffer = funcol.all_gather_tensor(kv_buffer, gather_dim=0, group=ring_mesh.get_group())
         kv_buffer = kv_buffer.chunk(world_size)
 
+        # The mask is sharded along the key sequence like key/value, so each ring step needs the mask of the rank
+        # whose KV chunk it attends to, not the local one.
+        ctx.ring_masks = None
+        if attn_mask is not None:
+            ring_masks = funcol.all_gather_tensor(attn_mask.contiguous(), gather_dim=0, group=ring_mesh.get_group())
+            ctx.ring_masks = ring_masks.chunk(world_size)
+
         for i in range(world_size):
+            if ctx.ring_masks is not None:
+                attn_mask = ctx.ring_masks[(rank + i) % world_size]
             if i > 0:
                 kv = kv_buffer[next_rank]
                 key_numel = key.numel()
@@ -2511,6 +2520,8 @@ class TemplatedRingAttention(torch.autograd.Function):
         kv_buffer = kv_buffer.chunk(world_size)
 
         for i in range(world_size):
+            if ctx.ring_masks is not None:
+                ctx.attn_mask = ctx.ring_masks[(rank + i) % world_size]
             if i > 0:
                 kv = kv_buffer[next_rank]
                 key_numel = key.numel()

@@ -196,6 +196,118 @@ class TestContextParallelAttentionBackward:
             )
 
 
+def _masked_attention_scores(query, key, attn_mask, scale):
+    # (B, S, H, D) inputs, (B, S_KV) bool key mask -> (B, H, S_Q, S_KV) masked scores.
+    scores = torch.einsum("bqhd,bkhd->bhqk", query, key) * scale
+    return scores.masked_fill(~attn_mask[:, None, None, :], float("-inf"))
+
+
+def _masked_math_forward_op(
+    ctx, query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, return_lse, _save_ctx=True, **kwargs
+):
+    """Math attention with a key mask that returns LSE, used to drive the ring loop on CPU."""
+    if _save_ctx:
+        ctx.save_for_backward(query, key, value)
+        ctx.attn_mask = attn_mask
+        ctx.scale = scale
+    scores = _masked_attention_scores(query, key, attn_mask, scale)
+    lse = scores.logsumexp(dim=-1)
+    out = torch.einsum("bhqk,bkhd->bqhd", (scores - lse[..., None]).exp(), value)
+    return out, lse.permute(0, 2, 1)
+
+
+def _masked_math_backward_op(ctx, grad_out, query, key, value, out, lse, **kwargs):
+    # Gradients of one ring iteration's KV chunk, given the fully reduced `out` and `lse`.
+    probs = (_masked_attention_scores(query, key, ctx.attn_mask, ctx.scale) - lse.permute(0, 2, 1)[..., None]).exp()
+    grad_value = torch.einsum("bhqk,bqhd->bkhd", probs, grad_out)
+    grad_probs = torch.einsum("bqhd,bkhd->bhqk", grad_out, value)
+    delta = (grad_out * out).sum(dim=-1).permute(0, 2, 1)[..., None]
+    grad_scores = probs * (grad_probs - delta) * ctx.scale
+    grad_query = torch.einsum("bhqk,bkhd->bqhd", grad_scores, key)
+    grad_key = torch.einsum("bhqk,bqhd->bkhd", grad_scores, query)
+    return grad_query, grad_key, grad_value
+
+
+def _ring_attention_key_mask_worker(rank, world_size, master_port, return_dict):
+    """Run `TemplatedRingAttention` with a key padding mask and compare against a full-sequence reference."""
+    try:
+        os.environ["MASTER_ADDR"] = "localhost"
+        os.environ["MASTER_PORT"] = str(master_port)
+        dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+
+        B, S, H, D = 1, 16, 2, 8
+        scale = D**-0.5
+        torch.manual_seed(0)
+        q, k, v, grad_out = (torch.randn(B, S, H, D, dtype=torch.float64) for _ in range(4))
+        # Only the last rank's keys are partly padded, so the masks held by the two ranks differ.
+        mask = torch.ones(B, S, dtype=torch.bool)
+        mask[:, -3:] = False
+
+        q_ref, k_ref, v_ref = (t.clone().requires_grad_(True) for t in (q, k, v))
+        scores = _masked_attention_scores(q_ref, k_ref, mask, scale)
+        ref_out = torch.einsum("bhqk,bkhd->bqhd", scores.softmax(dim=-1), v_ref)
+        ref_grads = torch.autograd.grad(ref_out, (q_ref, k_ref, v_ref), grad_out)
+
+        mesh = dist.device_mesh.init_device_mesh("cpu", (world_size, 1), mesh_dim_names=("ring", "ulysses"))
+        cp_config = ContextParallelConfig(ring_degree=world_size)
+        cp_config.setup(rank, world_size, torch.device("cpu"), mesh)
+        parallel_config = ParallelConfig(context_parallel_config=cp_config)
+
+        shard = slice(rank * S // world_size, (rank + 1) * S // world_size)
+        qs, ks, vs = (t[:, shard].clone().requires_grad_(True) for t in (q, k, v))
+        out = attention_dispatch.TemplatedRingAttention.apply(
+            qs,
+            ks,
+            vs,
+            mask[:, shard].contiguous(),
+            0.0,
+            False,
+            scale,
+            False,
+            False,
+            _masked_math_forward_op,
+            _masked_math_backward_op,
+            parallel_config,
+        )
+        out.backward(grad_out[:, shard])
+
+        errs = {"out": (out - ref_out[:, shard]).abs().max().item()}
+        for name, got, ref in zip(("dq", "dk", "dv"), (qs.grad, ks.grad, vs.grad), ref_grads):
+            errs[name] = (got - ref[:, shard]).abs().max().item()
+        return_dict[rank] = errs
+    except Exception as e:
+        return_dict[rank] = repr(e)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@is_attention
+@is_context_parallel
+class TestRingAttentionKeyMask:
+    def test_each_ring_step_uses_the_mask_of_its_kv_chunk(self):
+        """Regression test for https://github.com/huggingface/diffusers/issues/15496: every ring step used the local
+        key mask, even for the KV chunk of another rank."""
+        if not dist.is_available() or not dist.is_gloo_available():
+            pytest.skip("torch.distributed with gloo is not available.")
+
+        world_size = 2
+        return_dict = mp.Manager().dict()
+        mp.spawn(
+            _ring_attention_key_mask_worker,
+            args=(world_size, _find_free_port(), return_dict),
+            nprocs=world_size,
+            join=True,
+        )
+
+        for rank in range(world_size):
+            errs = return_dict.get(rank)
+            assert isinstance(errs, dict), f"rank {rank} failed: {errs}"
+            for name, err in errs.items():
+                # The ring merge runs in float32 (`convert_to_fp32`); the bug gives errors near 1.
+                assert err < 1e-5, f"rank {rank} `{name}` max abs error {err:.3e}: {errs}"
+
+
 @is_attention
 class TestAttentionModuleSetAttentionBackend:
     @pytest.mark.skipif(not is_kernels_available(), reason="`kernels` is not available.")
