@@ -800,14 +800,19 @@ class MotifVideoImage2VideoPipeline(DiffusionPipeline):
         video_sequence_length = packed_latent_num_frames * packed_latent_height * packed_latent_width
 
         sigmas = np.linspace(1.0, 1 / num_inference_steps, num_inference_steps)
+        # Schedulers with `use_flow_sigmas` (e.g. DPMSolverMultistepScheduler) compute their own shifted flow sigmas.
+        if self.scheduler.config.get("use_flow_sigmas", False):
+            sigmas = None
 
-        mu = calculate_shift(
-            video_sequence_length,
-            self.scheduler.config.get("base_image_seq_len", 256),
-            self.scheduler.config.get("max_image_seq_len", 4096),
-            self.scheduler.config.get("base_shift", 0.5),
-            self.scheduler.config.get("max_shift", 1.15),
-        )
+        mu = None
+        if self.scheduler.config.get("use_dynamic_shifting", False):
+            mu = calculate_shift(
+                video_sequence_length,
+                self.scheduler.config.get("base_image_seq_len", 256),
+                self.scheduler.config.get("max_image_seq_len", 4096),
+                self.scheduler.config.get("base_shift", 0.5),
+                self.scheduler.config.get("max_shift", 1.15),
+            )
         timesteps, num_inference_steps = retrieve_timesteps(
             self.scheduler,
             num_inference_steps,

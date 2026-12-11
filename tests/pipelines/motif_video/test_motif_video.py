@@ -21,7 +21,12 @@ from transformers import (
     T5Gemma2TextConfig,
 )
 
-from diffusers import AutoencoderKLWan, FlowMatchEulerDiscreteScheduler, MotifVideoPipeline
+from diffusers import (
+    AutoencoderKLWan,
+    DPMSolverMultistepScheduler,
+    FlowMatchEulerDiscreteScheduler,
+    MotifVideoPipeline,
+)
 from diffusers.guiders import AdaptiveProjectedGuidance
 from diffusers.models.transformers.transformer_motif_video import MotifVideoTransformer3DModel
 
@@ -124,6 +129,27 @@ class TestMotifVideoPipeline(MotifVideoPipelineTesterConfig, PipelineTesterMixin
         generated_video = video[0]
 
         assert generated_video.shape == self.output_shape
+
+    def test_inference_with_flow_sigmas_scheduler(self):
+        # Motif-Video-2B ships a `DPMSolverMultistepScheduler` config with `use_flow_sigmas=True`. Its `set_timesteps`
+        # takes no `sigmas`, and the pipeline must let it compute its own shifted schedule.
+        scheduler_config = {
+            "algorithm_type": "dpmsolver++",
+            "flow_shift": 15.0,
+            "prediction_type": "flow_prediction",
+            "solver_order": 2,
+            "use_flow_sigmas": True,
+        }
+        pipe = self.get_pipeline()
+        pipe.scheduler = DPMSolverMultistepScheduler(**scheduler_config)
+        inputs = self.get_dummy_inputs()
+
+        video = pipe(**inputs).frames
+
+        assert video[0].shape == self.output_shape
+        expected = DPMSolverMultistepScheduler(**scheduler_config)
+        expected.set_timesteps(inputs["num_inference_steps"])
+        assert torch.allclose(pipe.scheduler.sigmas, expected.sigmas)
 
     # T5Gemma2Encoder rebuilds its non-persistent RoPE buffers on load, so the reloaded encoder computes the prompt
     # embeddings from fp16 buffers rather than the fp32-derived ones the in-memory pipeline half()-ed. The drift stays
